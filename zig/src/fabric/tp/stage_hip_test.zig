@@ -234,3 +234,71 @@ test "a proxy copy still queued past its limit fails its call instead of waiting
     Stuck.finished = true;
     try d.vtable.download(d.ptr, &buf, 0x1000, buf.len);
 }
+
+test "HIP settle skips clock when ready immediately, reuses miss timestamp, and naps after spin window" {
+    const t = std.testing;
+    const Fake = struct {
+        var not_ready_left: usize = 0;
+        var now: u64 = 0;
+        var step_ns: u64 = 0;
+        var now_calls: usize = 0;
+        var sleep_calls: usize = 0;
+        var last_sleep: u64 = 0;
+
+        fn query(_: collective.Stream) callconv(.c) c_int {
+            if (not_ready_left > 0) {
+                not_ready_left -= 1;
+                return 600;
+            }
+            return 0;
+        }
+        fn readNow() u64 {
+            now_calls += 1;
+            now += step_ns;
+            return now;
+        }
+        fn nap(ns: u64) void {
+            sleep_calls += 1;
+            last_sleep = ns;
+            now += ns;
+        }
+    };
+
+    var h = Stuck.hip(10 * std.time.ns_per_ms);
+    h.api.hipStreamQuery = &Fake.query;
+    h.now_ns = &Fake.readNow;
+    h.sleep_ns = &Fake.nap;
+    const dev = h.device();
+    var buf: [64]u8 = undefined;
+
+    // 1. Ready on first query: zero clock reads and zero sleeps.
+    Fake.not_ready_left = 0;
+    Fake.now = 1000;
+    Fake.step_ns = 0;
+    Fake.now_calls = 0;
+    Fake.sleep_calls = 0;
+    try dev.vtable.download(dev.ptr, &buf, 0x1000, buf.len);
+    try t.expectEqual(@as(usize, 0), Fake.now_calls);
+    try t.expectEqual(@as(usize, 0), Fake.sleep_calls);
+
+    // 2. Two misses inside the spin window: 1 read per miss + 1 read after 64 spins = 4 reads total.
+    Fake.not_ready_left = 2;
+    Fake.now = 1000;
+    Fake.step_ns = 4 * std.time.ns_per_us;
+    Fake.now_calls = 0;
+    Fake.sleep_calls = 0;
+    try dev.vtable.upload(dev.ptr, 0x1000, &buf, buf.len);
+    try t.expectEqual(@as(usize, 4), Fake.now_calls);
+    try t.expectEqual(@as(usize, 0), Fake.sleep_calls);
+
+    // 3. Advancing past copy_spin_ns (500 us) transitions cleanly to 10 us naps.
+    Fake.not_ready_left = 2;
+    Fake.now = 1000;
+    Fake.step_ns = 600 * std.time.ns_per_us;
+    Fake.now_calls = 0;
+    Fake.sleep_calls = 0;
+    Fake.last_sleep = 0;
+    try dev.vtable.download(dev.ptr, &buf, 0x1000, buf.len);
+    try t.expectEqual(@as(usize, 1), Fake.sleep_calls);
+    try t.expectEqual(@as(u64, 10 * std.time.ns_per_us), Fake.last_sleep);
+}

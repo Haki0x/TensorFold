@@ -55,15 +55,19 @@ pub const Packed = struct {
         const custody = @min(@max(words, staged_ids), 64 << 20);
         return std.math.add(usize, try p.deviceBytes(), try std.math.add(usize, try std.math.add(usize, words, host_ids), try std.math.add(usize, staged_ids, custody)));
     }
+    /// Compact proposal head ID count staged on stack scratch before spilling to `gpa`.
+    pub const stack_ids = 1024;
     /// Success takes the nullable source; failure leaves its prepared generation intact.
     pub fn upload(source: *?Packed, d: *const Driver, budget: usize) !DeviceHead {
         const p = if (source.*) |*p| p else return error.ProposalAlreadyUploaded;
         if (try p.uploadBytes() > budget) return error.ProposalRowBudget;
         var codes = try memory.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(p.words));
         errdefer codes.free();
-        const allocator = p.gpa;
-        const ids = try allocator.alloc(i64, p.ids.len);
-        defer allocator.free(ids);
+        const gpa = p.gpa;
+        var stack_buf: [stack_ids]i64 = undefined;
+        const spill = p.ids.len > stack_ids;
+        const ids = if (spill) try gpa.alloc(i64, p.ids.len) else stack_buf[0..p.ids.len];
+        defer if (spill) gpa.free(ids);
         for (ids, p.ids) |*dst, id| dst.* = id;
         const mapped = try memory.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(ids));
         const result = DeviceHead{ .gpa = p.gpa, .codes = codes, .ids = mapped, .head = p.view(codes.ptr) };

@@ -131,13 +131,19 @@ pub const Side = struct {
         return @intCast(s.halves | held << 8);
     }
 
+    /// Expert count handled on stack scratch without heap allocations before spilling to `gpa`.
+    pub const stack_experts = 256;
+
     /// This side's tables, each expert's record admitted at its width; `sink.put` uploads them and gives the address.
     pub fn table(s: Side, gpa: std.mem.Allocator, records: anytype, shares: []const Share, sink: anytype) !Table {
         if (shares.len == 0 or records.len != shares.len) return error.BadExperts;
-        const ptrs = try gpa.alloc(u64, shares.len);
-        defer gpa.free(ptrs);
-        const entries = try gpa.alloc(i32, shares.len);
-        defer gpa.free(entries);
+        var ptrs_buf: [stack_experts]u64 = undefined;
+        var entries_buf: [stack_experts]i32 = undefined;
+        const spill = shares.len > stack_experts;
+        const ptrs = if (spill) try gpa.alloc(u64, shares.len) else ptrs_buf[0..shares.len];
+        defer if (spill) gpa.free(ptrs);
+        const entries = if (spill) try gpa.alloc(i32, shares.len) else entries_buf[0..shares.len];
+        defer if (spill) gpa.free(entries);
         for (records, shares, ptrs, entries) |r, x, *p, *v| {
             if (try admit(r) != s.halves) return error.UnsupportedExl3Width;
             v.* = try s.entry(x.ptr, x.bytes, x.held);
@@ -188,4 +194,71 @@ test "FITQ 2.0 tiles: a ring's halves and the fine bits' halves lie word by word
         for (out[0..words]) |v| seen |= @as(u64, 1) << @intCast(v);
         try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)) >> @intCast(64 - words), seen);
     }
+}
+
+test "FITQ 2.0 Side.table avoids heap allocations up to 256 experts and spills cleanly past 256" {
+    const t = std.testing;
+    const Rec = struct {
+        kind: enum { @"packed", plain8 } = .@"packed",
+        code2: ?enum { fq2, fq2p5, fq4, fq6, other } = .fq4,
+        rank: usize = 2,
+        shape: [2]usize = .{ 128, 128 },
+        rot_in: usize = 128,
+        rot_out: usize = 128,
+        unit: f64 = unit(exl3.fitq + 8).?,
+    };
+    const Sink = struct {
+        ptrs: [Side.stack_experts + 1]u64 = @splat(0),
+        entries: [Side.stack_experts + 1]i32 = @splat(0),
+        ptrs_len: usize = 0,
+        entries_len: usize = 0,
+        pub fn put(self: *@This(), comptime which: enum { ptrs, entries }, bytes: []const u8) !u64 {
+            switch (which) {
+                .ptrs => {
+                    @memcpy(std.mem.sliceAsBytes(&self.ptrs)[0..bytes.len], bytes);
+                    self.ptrs_len = bytes.len / @sizeOf(u64);
+                    return 0x1000;
+                },
+                .entries => {
+                    @memcpy(std.mem.sliceAsBytes(&self.entries)[0..bytes.len], bytes);
+                    self.entries_len = bytes.len / @sizeOf(i32);
+                    return 0x2000;
+                },
+            }
+        }
+    };
+    const side: Side = .{ .halves = exl3.fitq + 8, .blocks = 2, .across = 1 };
+    const block_bytes: u64 = 8 * 8 * 4 * exl3.tileWords(side.halves);
+    const recs: [Side.stack_experts + 1]Rec = @splat(.{});
+    var shares: [Side.stack_experts + 1]Share = undefined;
+    for (&shares, 0..) |*sh, i| {
+        sh.* = .{ .ptr = 0x10000 + @as(u64, @intCast(i)) * 64, .bytes = block_bytes * 2, .held = 1 + (i % 2) };
+    }
+
+    // 1. Up to stack_experts (256): zero heap allocations with exact uploaded bytes.
+    var tracked = t.FailingAllocator.init(t.allocator, .{});
+    var sink: Sink = .{};
+    const tab_stack = try side.table(tracked.allocator(), recs[0..Side.stack_experts], shares[0..Side.stack_experts], &sink);
+    try t.expectEqual(@as(usize, 0), tracked.allocations);
+    try t.expectEqual(@as(usize, Side.stack_experts), tab_stack.experts);
+    try t.expectEqual(@as(usize, Side.stack_experts), sink.ptrs_len);
+    try t.expectEqual(@as(usize, Side.stack_experts), sink.entries_len);
+    try t.expectEqual(shares[255].ptr, sink.ptrs[255]);
+    try t.expectEqual(try side.entry(shares[255].ptr, shares[255].bytes, shares[255].held), sink.entries[255]);
+
+    // 2. Past stack_experts (257): spills to gpa cleanly and handles OOM on both allocations.
+    sink = .{};
+    const tab_spill = try side.table(tracked.allocator(), &recs, &shares, &sink);
+    try t.expectEqual(@as(usize, 2), tracked.allocations);
+    try t.expectEqual(@as(usize, Side.stack_experts + 1), tab_spill.experts);
+    try t.expectEqual(shares[Side.stack_experts].ptr, sink.ptrs[Side.stack_experts]);
+    try t.expectEqual(try side.entry(shares[Side.stack_experts].ptr, shares[Side.stack_experts].bytes, shares[Side.stack_experts].held), sink.entries[Side.stack_experts]);
+
+    for (0..2) |fail_idx| {
+        var oom = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_idx });
+        try t.expectError(error.OutOfMemory, side.table(oom.allocator(), &recs, &shares, &sink));
+    }
+
+    const unsupported: Rec = .{ .code2 = .other };
+    try t.expectError(error.UnsupportedExl3Width, admit(unsupported));
 }

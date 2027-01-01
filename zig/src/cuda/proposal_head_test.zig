@@ -270,3 +270,49 @@ test "proposal rows: selected affine4 uses the existing packer and refuses anoth
     try t.expectError(error.ProposalBasisUnsupported, h.affine4(&kernels, s, selected, original, .{ 100, 200, 300 }, tiled));
     try t.expectEqual(@as(u32, 3), PackTrace.calls);
 }
+
+test "proposal rows: Packed.upload uses stack scratch up to stack_ids and spills cleanly past stack_ids" {
+    const words: [3 * 64]u16 align(16) = @splat(0x3f80);
+    var tracked = t.FailingAllocator.init(gpa, .{});
+    const ta = tracked.allocator();
+
+    // 1. Compact head (3 <= stack_ids): zero host allocations inside upload().
+    {
+        var d = Memory.init();
+        var p: ?h.Packed = try h.bf16(ta, Fixture{ .codes = std.mem.sliceAsBytes(&words) }, source());
+        defer if (p) |*owned| owned.deinit();
+        const before_compact = tracked.allocations;
+        var dev = try h.Packed.upload(&p, &d, try p.?.uploadBytes());
+        errdefer dev.deinit() catch {};
+        try t.expectEqual(@as(usize, 0), tracked.allocations - before_compact);
+        try t.expectEqualSlices(i64, &.{ 0, 3, 7 }, @as([*]const i64, @ptrFromInt(dev.ids.ptr))[0..3]);
+        try dev.deinit();
+    }
+
+    // 2. Large head (stack_ids + 1): spills cleanly to p.gpa and uploads exact i64 IDs.
+    {
+        const n_large = h.Packed.stack_ids + 1;
+        const big_ids = try gpa.alloc(u32, n_large);
+        defer gpa.free(big_ids);
+        for (big_ids, 0..) |*dst, i| dst.* = @intCast(i * 3);
+        const big_words = try gpa.alignedAlloc(u16, .@"16", n_large * 64);
+        defer gpa.free(big_words);
+        @memset(big_words, 0x3f80);
+        const big_src: q.Weight = .{ .bf16 = .{ .mode = .bf16, .codes = 0x2000, .scales = 0, .n = @intCast(n_large * 3), .k = 64, .npad = 4096 } };
+        var d2 = Memory.init();
+        var p2: ?h.Packed = try h.bf16(ta, Fixture{
+            .vocab = @intCast(n_large * 3),
+            .ids = big_ids,
+            .codes = std.mem.sliceAsBytes(big_words),
+        }, big_src);
+        defer if (p2) |*owned| owned.deinit();
+        const before_spill = tracked.allocations;
+        var dev2 = try h.Packed.upload(&p2, &d2, try p2.?.uploadBytes());
+        errdefer dev2.deinit() catch {};
+        try t.expectEqual(@as(usize, 1), tracked.allocations - before_spill);
+        const uploaded = @as([*]const i64, @ptrFromInt(dev2.ids.ptr))[0..n_large];
+        try t.expectEqual(@as(i64, 0), uploaded[0]);
+        try t.expectEqual(@as(i64, @intCast((n_large - 1) * 3)), uploaded[n_large - 1]);
+        try dev2.deinit();
+    }
+}

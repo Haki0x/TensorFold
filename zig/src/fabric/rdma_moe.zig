@@ -229,6 +229,29 @@ fn mappedMem() ![]align(vl.page) u8 {
     return posix.mmap(null, total_rdma_mem, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
 }
 
+/// Poll iterations between monotonic clock reads during active RDMA MoE response waits (power of two).
+pub const deadline_poll_stride: usize = 64;
+
+/// Lazy deadline and 64x batched clock polling for hot RDMA response loops.
+pub const RecvPoll = struct {
+    timeout_ns: u64,
+    clock: *const fn () u64 = nowNs,
+    deadline: ?u64 = null,
+    spins: usize = 0,
+
+    pub fn miss(p: *RecvPoll) error{RdmaTimeout}!void {
+        comptime std.debug.assert(deadline_poll_stride > 0 and (deadline_poll_stride & (deadline_poll_stride - 1)) == 0);
+        if (p.deadline == null) {
+            p.deadline = p.clock() +| p.timeout_ns;
+            if (p.timeout_ns == 0) return error.RdmaTimeout;
+        } else if (p.spins > 0 and (p.spins & (deadline_poll_stride - 1)) == 0) {
+            if (p.clock() > p.deadline.?) return error.RdmaTimeout;
+        }
+        p.spins +%= 1;
+        std.atomic.spinLoopHint();
+    }
+};
+
 pub const Spec = struct {
     magic_req: u32,
     magic_resp: u32,
@@ -378,7 +401,7 @@ pub fn Transport(comptime spec: Spec) type {
             }
 
             pub fn recvRespVar(c: *ClientLink, want_seq: u32, layer: u32, rows: u32, out_buf: []u8) ![]u8 {
-                const deadline = nowNs() + spec.recv_timeout_s * std.time.ns_per_s;
+                var poll: RecvPoll = .{ .timeout_ns = spec.recv_timeout_s * std.time.ns_per_s };
                 while (true) {
                     if (try c.peer.ring.next()) |raw| {
                         defer c.peer.ring.release() catch {};
@@ -394,8 +417,7 @@ pub fn Transport(comptime spec: Spec) type {
                         c.calls += 1;
                         return out_buf[0..payload.len];
                     }
-                    if (nowNs() > deadline) return error.RdmaTimeout;
-                    std.atomic.spinLoopHint();
+                    try poll.miss();
                 }
             }
 
@@ -517,4 +539,32 @@ test "connectTcp and listenTcp reject malformed IPv4 literals" {
         try std.testing.expectError(error.BadIp, connectTcp(bad_ip, 29540));
         try std.testing.expectError(error.BadIp, listenTcp(bad_ip, 29540));
     }
+}
+
+test "RecvPoll skips clock when ready, batches polls 64x, and raises RdmaTimeout past deadline" {
+    const Clock = struct {
+        var now: u64 = 1000;
+        var step_ns: u64 = 0;
+        var calls: usize = 0;
+        fn read() u64 {
+            calls += 1;
+            now += step_ns;
+            return now;
+        }
+    };
+    Clock.now = 1000;
+    Clock.step_ns = 10;
+    Clock.calls = 0;
+    var poll: RecvPoll = .{ .timeout_ns = 500, .clock = Clock.read };
+    try std.testing.expectEqual(@as(usize, 0), Clock.calls);
+    for (0..129) |_| try poll.miss();
+    try std.testing.expectEqual(@as(usize, 3), Clock.calls);
+
+    Clock.now = 1000;
+    Clock.step_ns = 600;
+    Clock.calls = 0;
+    var expiring: RecvPoll = .{ .timeout_ns = 500, .clock = Clock.read };
+    for (0..deadline_poll_stride) |_| try expiring.miss();
+    try std.testing.expectError(error.RdmaTimeout, expiring.miss());
+    try std.testing.expectEqual(@as(usize, 2), Clock.calls);
 }

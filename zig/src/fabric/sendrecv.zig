@@ -44,6 +44,9 @@ pub const Link = struct {
 
 const max = collective.max_ranks;
 
+/// Poll iterations between monotonic clock reads during active receive waits (power of two).
+pub const deadline_poll_stride: usize = 64;
+
 /// Lockstep steps over a link: each step one message to and from every peer; a step's views live until the next post.
 pub const Exchange = struct {
     link: Link,
@@ -52,6 +55,7 @@ pub const Exchange = struct {
     held: bool = false,
     own: []const u8 = &.{},
     timeout_ns: u64 = 10 * std.time.ns_per_s,
+    clock: *const fn () u64 = words.nowNs,
 
     pub fn init(link: Link) Exchange {
         std.debug.assert(link.size() <= max);
@@ -77,9 +81,10 @@ pub const Exchange = struct {
 
     /// Wait for every peer's message of `step`; out[p] views it until the next post.
     pub fn complete(x: *Exchange, step: u64, out: [][]const u8) Error!void {
+        comptime std.debug.assert(deadline_poll_stride > 0 and (deadline_poll_stride & (deadline_poll_stride - 1)) == 0);
         std.debug.assert(step == x.step and out.len == x.link.size());
         const me = x.link.rank();
-        const deadline = words.nowNs() + x.timeout_ns;
+        var deadline: ?u64 = null;
         var acquired_mask: u64 = 0;
         errdefer {
             for (0..x.link.size()) |idx| {
@@ -95,13 +100,20 @@ pub const Exchange = struct {
                 o.* = x.own;
                 continue;
             }
+            var spins: usize = 0;
             while (true) {
                 if (try x.link.next(p)) |m| {
                     o.* = m;
                     acquired_mask |= @as(u64, 1) << @intCast(i);
                     break;
                 }
-                if (words.nowNs() > deadline) return error.PeerTimeout;
+                if (deadline == null) {
+                    deadline = x.clock() +| x.timeout_ns;
+                    if (x.timeout_ns == 0) return error.PeerTimeout;
+                } else if (spins > 0 and (spins & (deadline_poll_stride - 1)) == 0) {
+                    if (x.clock() > deadline.?) return error.PeerTimeout;
+                }
+                spins +%= 1;
                 std.atomic.spinLoopHint();
             }
         }
@@ -134,3 +146,96 @@ pub const Exchange = struct {
         return x.link.rank();
     }
 };
+
+test "sendrecv Exchange.complete skips clock on ready rings, batches polls 64x, and releases peers on timeout" {
+    const t = std.testing;
+    const Mock = struct {
+        misses_left: [3]usize = .{ 0, 0, 0 },
+        msgs: [3][]const u8 = .{ "r0", "r1", "r2" },
+        released: [3]usize = .{ 0, 0, 0 },
+        flushes: usize = 0,
+
+        fn of(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn rankFn(_: *anyopaque) u32 {
+            return 0;
+        }
+        fn sizeFn(_: *anyopaque) u32 {
+            return 3;
+        }
+        fn sendFn(_: *anyopaque, _: u32, _: []const u8) Error!void {}
+        fn nextFn(ptr: *anyopaque, peer: u32) Error!?[]const u8 {
+            const self = of(ptr);
+            if (self.misses_left[peer] > 0) {
+                self.misses_left[peer] -= 1;
+                return null;
+            }
+            return self.msgs[peer];
+        }
+        fn releaseFn(ptr: *anyopaque, peer: u32) Error!void {
+            of(ptr).released[peer] += 1;
+        }
+        fn flushFn(ptr: *anyopaque) Error!void {
+            of(ptr).flushes += 1;
+        }
+        const vtable: Link.VTable = .{
+            .rank = rankFn,
+            .size = sizeFn,
+            .send = sendFn,
+            .next = nextFn,
+            .release = releaseFn,
+            .flush = flushFn,
+        };
+    };
+    const Clock = struct {
+        var now: u64 = 1000;
+        var step_ns: u64 = 0;
+        var calls: usize = 0;
+        fn read() u64 {
+            calls += 1;
+            now += step_ns;
+            return now;
+        }
+    };
+
+    var mock: Mock = .{};
+    var ex = Exchange.init(.{ .ptr = &mock, .vtable = &Mock.vtable });
+    ex.clock = Clock.read;
+    ex.timeout_ns = 500;
+    const chunks = [_][]const u8{ "own", "to1", "to2" };
+    var out: [3][]const u8 = undefined;
+
+    // 1. Ready on first poll: zero clock reads across all peers.
+    Clock.now = 1000;
+    Clock.step_ns = 0;
+    Clock.calls = 0;
+    try ex.exchange(&chunks, &out);
+    try t.expectEqual(@as(usize, 0), Clock.calls);
+    try t.expectEqualStrings("own", out[0]);
+    try t.expectEqualStrings("r1", out[1]);
+    try t.expectEqualStrings("r2", out[2]);
+    try t.expectEqual(@as(usize, 1), mock.flushes);
+
+    // 2. Delayed peer arriving after 129 misses: 1 lazy deadline arm + 2 stride checks = 3 clock reads.
+    mock.misses_left = .{ 0, 129, 0 };
+    Clock.now = 1000;
+    Clock.step_ns = 10;
+    Clock.calls = 0;
+    try ex.exchange(&chunks, &out);
+    try t.expectEqual(@as(usize, 3), Clock.calls);
+    try t.expectEqualStrings("r1", out[1]);
+    try t.expectEqualStrings("r2", out[2]);
+
+    // 3. Peer 2 stalls past deadline: PeerTimeout releases already-acquired peer 1 and resets held state.
+    const rel_before = mock.released[1];
+    mock.misses_left = .{ 0, 0, 500 };
+    Clock.now = 1000;
+    Clock.step_ns = 600;
+    Clock.calls = 0;
+    try t.expectError(error.PeerTimeout, ex.exchange(&chunks, &out));
+    try t.expectEqual(@as(usize, 2), Clock.calls);
+    try t.expectEqual(rel_before + 2, mock.released[1]); // 1 release from prior post + 1 from errdefer
+    try t.expect(!ex.held);
+    try t.expectEqual(ex.step, ex.completed);
+}

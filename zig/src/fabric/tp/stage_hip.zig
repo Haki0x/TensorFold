@@ -42,6 +42,8 @@ const not_ready: Result = 600;
 const copy_look_ns = 3 * std.time.ns_per_us;
 const copy_spin_ns = 500 * std.time.ns_per_us;
 const copy_nap_ns = 10 * std.time.ns_per_us;
+/// Spin hints batched per clock read inside the short backoff window (power of two).
+pub const spin_poll_stride: usize = 64;
 
 /// The proxy copies on a stream of its own and waits for each copy; the caller's stream only writes and waits.
 pub const Hip = struct {
@@ -49,6 +51,8 @@ pub const Hip = struct {
     own: Stream = null,
     /// A copy still queued past this fails its call and frees every stream: its queue may be one a parked stream holds.
     limit_ns: u64 = 30 * std.time.ns_per_s,
+    now_ns: *const fn () u64 = sock.nowNs,
+    sleep_ns: *const fn (u64) void = sock.sleepNs,
 
     /// The current GPU, through the HIP runtime `lib` the caller opened; refuses one whose streams cannot wait.
     pub fn init(lib: *sys.DynLib) Error!Hip {
@@ -107,21 +111,32 @@ pub const Hip = struct {
 
     /// The proxy's stream has finished its copy, or the copy failed, or `limit_ns` passed without it.
     fn settle(h: *Hip) Error!void {
-        const t0 = sock.nowNs();
+        comptime std.debug.assert(spin_poll_stride > 0 and (spin_poll_stride & (spin_poll_stride - 1)) == 0);
+        var t0: ?u64 = null;
         while (true) {
             const res = h.api.hipStreamQuery(h.own);
             if (res != not_ready) return call(res, "hipStreamQuery");
-            const waited = sock.nowNs() - t0;
+            const now = h.now_ns();
+            const start = t0 orelse blk: {
+                t0 = now;
+                break :blk now;
+            };
+            const waited = now -| start;
             if (waited > h.limit_ns) {
                 log.err("[tensorfold] tp: a staged copy was still queued after {d} ms", .{waited / std.time.ns_per_ms});
                 return error.BackendFailed;
             }
             if (waited >= copy_spin_ns) {
-                sock.sleepNs(copy_nap_ns);
+                h.sleep_ns(copy_nap_ns);
                 continue;
             }
-            const next = sock.nowNs() + copy_look_ns; // asking too often slows the copy itself
-            while (sock.nowNs() < next) std.atomic.spinLoopHint();
+            const next = now +| copy_look_ns; // asking too often slows the copy itself
+            var spins: usize = 0;
+            while (true) {
+                std.atomic.spinLoopHint();
+                spins +%= 1;
+                if ((spins & (spin_poll_stride - 1)) == 0 and h.now_ns() >= next) break;
+            }
         }
     }
 
