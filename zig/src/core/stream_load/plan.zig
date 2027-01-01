@@ -38,8 +38,10 @@ pub const Plan = struct {
     /// No two chunks of a unit share a buffer byte, so its buffer ends the same in whatever order they land.
     pub fn init(gpa: Allocator, count: u32, extents: []const Extent, options: Options) !Plan {
         if (options.chunk_bytes == 0 or options.chunk_bytes % alignment != 0) return error.BadChunkSize;
-        const order = try gpa.alloc(usize, extents.len);
-        defer gpa.free(order);
+        var order_stack: [128]usize = undefined;
+        const order_heap: ?[]usize = if (extents.len <= order_stack.len) null else try gpa.alloc(usize, extents.len);
+        defer if (order_heap) |h| gpa.free(h);
+        const order = if (order_heap) |h| h else order_stack[0..extents.len];
         for (order, extents, 0..) |*o, e, i| {
             if (e.unit >= count) return error.BadUnit;
             const end = std.math.add(u64, e.offset, e.len) catch return error.BadExtent;
@@ -47,17 +49,39 @@ pub const Plan = struct {
             o.* = i;
         }
         std.mem.sort(usize, order, extents, earlier);
+        // Count chunks up front so `chunks` allocates once at its exact length with no shrink copy.
+        var total_chunks: usize = 0;
+        {
+            var k: usize = 0;
+            for (0..count) |unit| {
+                var need: usize = 0;
+                while (k < order.len and extents[order[k]].unit == unit) {
+                    const e = extents[order[k]];
+                    const lo = std.mem.alignBackward(u64, e.offset, alignment);
+                    var hi = e.offset + e.len;
+                    k += 1;
+                    while (k < order.len and joins(extents[order[k]], e, hi, options.join_gap)) : (k += 1)
+                        hi = @max(hi, extents[order[k]].offset + extents[order[k]].len);
+                    const len = std.math.cast(usize, hi - lo) orelse return error.BadExtent;
+                    need = std.math.add(usize, need, std.mem.alignForward(usize, len, alignment)) catch
+                        return error.BadExtent;
+                    total_chunks = std.math.add(usize, total_chunks, (len - 1) / options.chunk_bytes + 1) catch
+                        return error.BadExtent;
+                }
+            }
+        }
         const first = try gpa.alloc(usize, @as(usize, count) + 1);
         errdefer gpa.free(first);
         const bytes = try gpa.alloc(usize, count);
         errdefer gpa.free(bytes);
         const at = try gpa.alloc(usize, extents.len);
         errdefer gpa.free(at);
-        var chunks: std.ArrayList(Chunk) = .empty;
-        errdefer chunks.deinit(gpa);
+        const chunks = try gpa.alloc(Chunk, total_chunks);
+        errdefer gpa.free(chunks);
+        var chunk_i: usize = 0;
         var k: usize = 0;
         for (bytes, first[0..count], 0..) |*need, *from, unit| {
-            from.* = chunks.items.len;
+            from.* = chunk_i;
             need.* = 0;
             while (k < order.len and extents[order[k]].unit == unit) {
                 // one run: a file's tensors no further apart than the gap, from the block the first starts in
@@ -68,27 +92,28 @@ pub const Plan = struct {
                 k += 1;
                 while (k < order.len and joins(extents[order[k]], e, hi, options.join_gap)) : (k += 1)
                     hi = @max(hi, extents[order[k]].offset + extents[order[k]].len);
-                const len = std.math.cast(usize, hi - lo) orelse return error.BadExtent;
-                const end = std.math.add(usize, need.*, std.mem.alignForward(usize, len, alignment)) catch
-                    return error.BadExtent;
+                const len: usize = @intCast(hi - lo);
+                const end = need.* + std.mem.alignForward(usize, len, alignment);
                 for (order[start..k]) |o| at[o] = need.* + @as(usize, @intCast(extents[o].offset - lo));
                 var done: usize = 0;
                 while (done < len) {
                     const take = @min(len - done, options.chunk_bytes);
-                    try chunks.append(gpa, .{
+                    chunks[chunk_i] = .{
                         .unit = e.unit,
                         .file = e.file,
                         .offset = lo + done,
                         .len = take,
                         .at = need.* + done,
-                    });
+                    };
+                    chunk_i += 1;
                     done += take;
                 }
                 need.* = end;
             }
         }
-        first[count] = chunks.items.len;
-        return .{ .gpa = gpa, .chunks = try chunks.toOwnedSlice(gpa), .first = first, .bytes = bytes, .at = at };
+        std.debug.assert(chunk_i == total_chunks);
+        first[count] = chunk_i;
+        return .{ .gpa = gpa, .chunks = chunks, .first = first, .bytes = bytes, .at = at };
     }
 
     pub fn deinit(p: *Plan) void {
@@ -212,4 +237,29 @@ test "stream load plan: every allocation failure leaves nothing behind" {
         .{ .unit = 1, .file = 1, .offset = 0, .len = 9 * alignment },
     };
     try t.checkAllAllocationFailures(t.allocator, planOnce, .{&extents});
+}
+
+test "stream load plan: >128 extents spill order to heap and allocate exact chunk count" {
+    const gpa = t.allocator;
+    var extents: [140]Extent = undefined;
+    for (&extents, 0..) |*e, i| {
+        const rev = 139 - i;
+        e.* = .{
+            .unit = @intCast(rev % 4),
+            .file = @intCast((rev / 4) % 2),
+            .offset = @as(u64, rev) * 3 * alignment + 5,
+            .len = alignment + 17,
+        };
+    }
+    var p = try Plan.init(gpa, 4, &extents, .{ .chunk_bytes = alignment, .join_gap = 0 });
+    defer p.deinit();
+    try t.expectEqual(@as(usize, 140 * 2), p.chunks.len);
+    try t.expectEqual(@as(usize, p.chunks.len), p.first[4]);
+    var no_remap = t.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
+    try t.checkAllAllocationFailures(no_remap.allocator(), struct {
+        fn run(a: Allocator, ex: []const Extent) !void {
+            var pl = try Plan.init(a, 4, ex, .{ .chunk_bytes = alignment, .join_gap = 0 });
+            pl.deinit();
+        }
+    }.run, .{&extents});
 }

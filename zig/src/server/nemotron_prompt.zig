@@ -166,6 +166,24 @@ fn dumps(a: Allocator, v: Value) Allocator.Error![]const u8 {
     return out.written();
 }
 
+const scan_width = 16;
+const ScanVec = @Vector(scan_width, u8);
+const ScanMask = u16;
+
+fn nextControlOpen(s: []const u8, start: usize) usize {
+    var i = start;
+    while (s.len - i >= scan_width) {
+        const block: ScanVec = s[i..][0..scan_width].*;
+        const m_lt: ScanMask = @bitCast(block == @as(ScanVec, @splat('<')));
+        const m_lb: ScanMask = @bitCast(block == @as(ScanVec, @splat('[')));
+        const mask = m_lt | m_lb;
+        if (mask != 0) return i + @ctz(mask);
+        i += scan_width;
+    }
+    while (i < s.len and s[i] != '<' and s[i] != '[') : (i += 1) {}
+    return i;
+}
+
 /// `sanitize_control_tokens=True`: added token spelled in content is plain text, tokenized apart from sides.
 fn encode(cx: *Cx, text: model_text.Text, head: []const u8, content_raw: []const u8, tail: []const u8) errors.Refused![]u32 {
     const a = cx.a;
@@ -176,7 +194,9 @@ fn encode(cx: *Cx, text: model_text.Text, head: []const u8, content_raw: []const
     var i: usize = 0;
     var from: usize = 0;
     while (i < content.len) {
-        const n = if (content[i] == '<' or content[i] == '[') controlAt(text, content[i..]) else 0;
+        i = nextControlOpen(content, i);
+        if (i == content.len) break;
+        const n = controlAt(text, content[i..]);
         if (n == 0) {
             i += 1;
             continue;
@@ -208,30 +228,48 @@ fn normal(cx: *Cx, text: model_text.Text, s: []const u8) errors.Refused![]const 
 /// The longest added token spelled at the start of `s` (its byte length), or 0.
 fn controlAt(text: model_text.Text, s: []const u8) usize {
     const close: u8 = if (s[0] == '<') '>' else ']';
+    const limit = @min(s.len, 96);
     var best: usize = 0;
     var j: usize = 1;
-    while (j < s.len and j < 96) : (j += 1) {
-        if (s[j] != close) continue;
-        if (text.tokenId(s[0 .. j + 1])) |id| if (text.isAdded(id)) {
-            best = j + 1;
+    while (j < limit) {
+        const hit = std.mem.indexOfScalarPos(u8, s[0..limit], j, close) orelse break;
+        if (text.tokenId(s[0 .. hit + 1])) |id| if (text.isAdded(id)) {
+            best = hit + 1;
         };
+        j = hit + 1;
     }
     return best;
 }
 
+fn isSanitizerMarker(s: []const u8, i: usize) bool {
+    return i + 4 <= s.len and s[i] == 0xf3 and s[i + 1] == 0xb0 and s[i + 2] == 0x80 and (s[i + 3] == 0x80 or s[i + 3] == 0x81);
+}
+
 /// Content with sanitizer private markers (U+F0000, U+F0001) dropped, matching `mark_control_tokens`.
 fn unmark(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOf(u8, s, "\u{F0000}") == null and std.mem.indexOf(u8, s, "\u{F0001}") == null) return s;
+    var scan: usize = 0;
+    const first: usize = while (scan < s.len) {
+        const hit = std.mem.indexOfScalarPos(u8, s, scan, 0xf3) orelse return s;
+        if (isSanitizerMarker(s, hit)) break hit;
+        scan = hit + 1;
+    } else return s;
     var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
+    errdefer out.deinit(a);
+    try out.ensureTotalCapacity(a, s.len - 4);
+    out.appendSliceAssumeCapacity(s[0..first]);
+    var from = first + 4;
+    var i = from;
     while (i < s.len) {
-        if (i + 4 <= s.len and (std.mem.eql(u8, s[i..][0..4], "\u{F0000}") or std.mem.eql(u8, s[i..][0..4], "\u{F0001}"))) {
-            i += 4;
-            continue;
+        const hit = std.mem.indexOfScalarPos(u8, s, i, 0xf3) orelse break;
+        if (isSanitizerMarker(s, hit)) {
+            out.appendSliceAssumeCapacity(s[from..hit]);
+            i = hit + 4;
+            from = i;
+        } else {
+            i = hit + 1;
         }
-        try out.append(a, s[i]);
-        i += 1;
     }
+    out.appendSliceAssumeCapacity(s[from..]);
     return out.items;
 }
 
@@ -329,4 +367,54 @@ test "Settings.parse: the release's fields read; a missing, mistyped or out-of-r
         "{\"readout_token_id\":4294967296,\"state_end_token_id\":101,\"max_input_tokens\":131072,\"max_questions\":8,\"max_candidates_per_read\":64,\"decision_attention_layout\":\"state_sees_own_question\",\"labels\":{\"choice\":[\"A\",\"B\"],\"noul\":[\"N\",\"Y\"],\"score\":[\"1\",\"2\"]},\"temperature\":{\"choice\":1.0,\"noul\":2}}",
     };
     for (bad) |text| try std.testing.expectError(error.BadDecisionJson, Settings.parse(a, text));
+}
+
+fn oracleUnmark(a: Allocator, s: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, s, "\u{F0000}") == null and std.mem.indexOf(u8, s, "\u{F0001}") == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i + 4 <= s.len and (std.mem.eql(u8, s[i..][0..4], "\u{F0000}") or std.mem.eql(u8, s[i..][0..4], "\u{F0001}"))) {
+            i += 4;
+            continue;
+        }
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+test "unmark and nextControlOpen match scalar oracle across SIMD boundaries, private markers, and OOM" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][]const u8{
+        "",
+        "plain text without markers or brackets 0123456789abcdef",
+        "\u{F0000}lead\u{F0001}mid\u{F0002}keep\xf3\x00tail\u{F0000}",
+        "0123456789abcdef\u{F0001}\u{F0000}0123456789abcdef\xf3\xb0\x80",
+    };
+    for (cases) |s| {
+        const got = try unmark(a, s);
+        const want = try oracleUnmark(a, s);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const scan_text = "0123456789abcdef<tag>0123456789abcde[tok]0123456789abcdef";
+    var pos: usize = 0;
+    while (pos < scan_text.len) {
+        const got = nextControlOpen(scan_text, pos);
+        var want = pos;
+        while (want < scan_text.len and scan_text[want] != '<' and scan_text[want] != '[') : (want += 1) {}
+        try std.testing.expectEqual(want, got);
+        pos = if (got < scan_text.len) got + 1 else scan_text.len;
+    }
+    var no_remap = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_remap.allocator(), struct {
+        fn run(failing: Allocator, s: []const u8) !void {
+            var ar: std.heap.ArenaAllocator = .init(failing);
+            defer ar.deinit();
+            _ = try unmark(ar.allocator(), s);
+        }
+    }.run, .{cases[2]});
 }

@@ -37,8 +37,10 @@ pub fn allocatePriced(gpa: Allocator, fixed: []const u32, probs: []const []const
 
 /// allocate, each count also priced by the head steps that draft it.
 pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const f64, costs: *const Table, overhead_ms: f64, max_rows: u64, head: HeadCost) ![]u32 {
-    const counts = try gpa.alloc(u32, probs.len);
-    defer gpa.free(counts);
+    var counts_stack: [64]u32 = undefined;
+    const counts_heap: ?[]u32 = if (probs.len <= counts_stack.len) null else try gpa.alloc(u32, probs.len);
+    defer if (counts_heap) |h| gpa.free(h);
+    const counts = if (counts_heap) |h| h else counts_stack[0..probs.len];
     const best_counts = try gpa.alloc(u32, probs.len);
     @memset(counts, 0);
     @memset(best_counts, 0);
@@ -121,46 +123,41 @@ pub fn extendCosts(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
     var out: Table = .{};
     errdefer out.deinit(gpa);
     if (costs.len == 0) return out;
-    const measured = try gpa.dupe(Cost, costs);
-    defer gpa.free(measured);
+    var measured_stack: [64]Cost = undefined;
+    const measured_heap: ?[]Cost = if (costs.len <= measured_stack.len) null else try gpa.dupe(Cost, costs);
+    defer if (measured_heap) |h| gpa.free(h);
+    const measured = if (measured_heap) |h| h else blk: {
+        @memcpy(measured_stack[0..costs.len], costs);
+        break :blk measured_stack[0..costs.len];
+    };
     std.mem.sort(Cost, measured, {}, struct {
         fn less(_: void, a: Cost, b: Cost) bool {
             return a.width < b.width;
         }
     }.less);
     const widest = measured[measured.len - 1];
+    var idx: usize = 0;
+    var below: ?Cost = null;
     var total: u32 = 1;
     while (total <= rows) : (total += 1) {
+        while (idx < measured.len and measured[idx].width < total) : (idx += 1) {
+            below = measured[idx];
+        }
         var value: f64 = undefined;
-        if (find(measured, total)) |ms| {
-            value = ms;
+        if (idx < measured.len and measured[idx].width == total) {
+            value = measured[idx].ms;
         } else if (total > widest.width) {
             value = widest.ms * @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(widest.width));
+        } else if (below) |b| {
+            const above = measured[idx];
+            const span: f64 = @floatFromInt(above.width - b.width);
+            value = b.ms + (above.ms - b.ms) * @as(f64, @floatFromInt(total - b.width)) / span;
         } else {
-            var above: Cost = undefined;
-            for (measured) |c| {
-                if (c.width > total) {
-                    above = c;
-                    break;
-                }
-            }
-            var below: ?Cost = null;
-            for (measured) |c| {
-                if (c.width < total) below = c;
-            }
-            if (below) |b| {
-                const span: f64 = @floatFromInt(above.width - b.width);
-                value = b.ms + (above.ms - b.ms) * @as(f64, @floatFromInt(total - b.width)) / span;
-            } else value = above.ms;
+            value = measured[idx].ms;
         }
         try out.put(gpa, total, value);
     }
     return out;
-}
-
-fn find(costs: []const Cost, width: u32) ?f64 {
-    for (costs) |c| if (c.width == width) return c.ms;
-    return null;
 }
 
 test "allocate takes the widest round when no cost is timed" {
@@ -262,4 +259,86 @@ test "extendCosts interpolates and extrapolates" {
     try std.testing.expectEqual(@as(?f64, 4.0), t.get(1));
     try std.testing.expectEqual(@as(?f64, 6.0), t.get(3));
     try std.testing.expectEqual(@as(?f64, 12.0), t.get(6));
+}
+
+fn oracleExtendCosts(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
+    var out: Table = .{};
+    errdefer out.deinit(gpa);
+    if (costs.len == 0) return out;
+    const measured = try gpa.dupe(Cost, costs);
+    defer gpa.free(measured);
+    std.mem.sort(Cost, measured, {}, struct {
+        fn less(_: void, a: Cost, b: Cost) bool {
+            return a.width < b.width;
+        }
+    }.less);
+    const widest = measured[measured.len - 1];
+    var total: u32 = 1;
+    while (total <= rows) : (total += 1) {
+        var value: f64 = undefined;
+        const exact = for (measured) |c| {
+            if (c.width == total) break c.ms;
+        } else null;
+        if (exact) |ms| {
+            value = ms;
+        } else if (total > widest.width) {
+            value = widest.ms * @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(widest.width));
+        } else {
+            var above: Cost = undefined;
+            for (measured) |c| if (c.width > total) {
+                above = c;
+                break;
+            };
+            var below: ?Cost = null;
+            for (measured) |c| if (c.width < total) {
+                below = c;
+            };
+            if (below) |b| {
+                const span: f64 = @floatFromInt(above.width - b.width);
+                value = b.ms + (above.ms - b.ms) * @as(f64, @floatFromInt(total - b.width)) / span;
+            } else value = above.ms;
+        }
+        try out.put(gpa, total, value);
+    }
+    return out;
+}
+
+test "extendCosts and allocateDrafts match scalar oracle across stack/heap boundaries and OOM" {
+    const gpa = std.testing.allocator;
+    // >64 measured widths with duplicates exercise heap fallback and duplicate-width semantics.
+    var wide_costs: [70]Cost = undefined;
+    for (&wide_costs, 0..) |*c, i| {
+        const w: u32 = @intCast((i / 2) * 3 + 2);
+        c.* = .{ .width = w, .ms = @as(f64, @floatFromInt(w)) * 1.5 + @as(f64, @floatFromInt(i % 2)) * 0.25 };
+    }
+    var got = try extendCosts(gpa, &wide_costs, 130);
+    defer got.deinit(gpa);
+    var want = try oracleExtendCosts(gpa, &wide_costs, 130);
+    defer want.deinit(gpa);
+    for (1..131) |w| {
+        const g = got.get(@intCast(w)).?;
+        const e = want.get(@intCast(w)).?;
+        try std.testing.expectEqual(@as(u64, @bitCast(e)), @as(u64, @bitCast(g)));
+    }
+
+    // >64 concurrent streams exercise allocateDrafts heap fallback cleanly.
+    var fixed_many: [70]u32 = @splat(1);
+    const p_row = [_]f64{ 0.7, 0.2 };
+    var probs_many: [70][]const f64 = @splat(&p_row);
+    const res_many = try allocateDrafts(gpa, &fixed_many, &probs_many, &got, 1.0, 90, .{});
+    defer gpa.free(res_many);
+    try std.testing.expectEqual(@as(usize, 70), res_many.len);
+
+    var no_remap = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_remap.allocator(), struct {
+        fn run(a: Allocator, cs: []const Cost) !void {
+            var t = try extendCosts(a, cs[0..10], 20);
+            defer t.deinit(a);
+            const ps = [_][]const f64{ &.{ 0.8, 0.4 }, &.{ 0.6, 0.2 } };
+            const r1 = try allocateDrafts(a, &.{ 1, 1 }, &ps, &t, 1.0, 6, .{});
+            defer a.free(r1);
+            var t_big = try extendCosts(a, cs, 110);
+            defer t_big.deinit(a);
+        }
+    }.run, .{&wide_costs});
 }

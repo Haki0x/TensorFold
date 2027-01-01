@@ -17,23 +17,45 @@ pub const Plan = struct {
 
     /// Resume points: every assistant message's start, and the second message's.
     fn points(p: Plan, a: Allocator, ids: []const u32) ![]u32 {
-        var found: std.ArrayList(u32) = .empty;
-        var seen: usize = 0;
-        if (p.openers.len > 0) for (ids, 0..) |t, i| {
-            if (std.mem.indexOfScalar(u32, p.openers, t) == null) continue;
-            seen += 1;
-            if (seen == 2) {
-                try found.append(a, @intCast(i));
-                break;
+        var second_opener: ?u32 = null;
+        if (p.openers.len > 0) {
+            var seen: usize = 0;
+            for (ids, 0..) |t, i| {
+                if (std.mem.indexOfScalar(u32, p.openers, t) == null) continue;
+                seen += 1;
+                if (seen == 2) {
+                    if (i > 0) second_opener = @intCast(i);
+                    break;
+                }
             }
-        };
-        const k = p.assistant.len;
-        if (k > 0 and ids.len >= k) for (0..ids.len - k + 1) |i| {
-            if (std.mem.eql(u32, ids[i..][0..k], p.assistant)) try found.append(a, @intCast(i));
-        };
-        std.mem.sort(u32, found.items, {}, std.sort.asc(u32));
+        }
         var out: std.ArrayList(u32) = .empty;
-        for (found.items) |q| if (q > 0 and (out.items.len == 0 or out.items[out.items.len - 1] != q)) try out.append(a, q);
+        errdefer out.deinit(a);
+        const k = p.assistant.len;
+        if (k > 0 and ids.len >= k) {
+            const limit = ids.len - k + 1;
+            const first_tok = p.assistant[0];
+            var pos: usize = 0;
+            while (pos < limit) {
+                const hit = std.mem.indexOfScalarPos(u32, ids[0..limit], pos, first_tok) orelse break;
+                if (k == 1 or std.mem.eql(u32, ids[hit + 1 ..][0 .. k - 1], p.assistant[1..])) {
+                    const q: u32 = @intCast(hit);
+                    if (q > 0) {
+                        if (second_opener) |so| {
+                            if (so < q) {
+                                try out.append(a, so);
+                                second_opener = null;
+                            } else if (so == q) {
+                                second_opener = null;
+                            }
+                        }
+                        try out.append(a, q);
+                    }
+                }
+                pos = hit + 1;
+            }
+        }
+        if (second_opener) |so| try out.append(a, so);
         return out.items;
     }
 
@@ -69,10 +91,33 @@ pub const Plan = struct {
 /// `starts` with `cut` too: a state kept just before a conversation's own text reads only shared tokens.
 pub fn withCut(a: Allocator, starts: []const u32, cut: u32, len: usize, min_chunk: u32) ![]const u32 {
     if (cut == 0 or cut >= len) return starts;
+    var keep: usize = 0;
+    var sorted = true;
+    var prev: u32 = 0;
+    for (starts, 0..) |s, i| {
+        if (i > 0 and s < prev) sorted = false;
+        prev = s;
+        if (@max(s, cut) - @min(s, cut) >= min_chunk) keep += 1;
+    }
     var out: std.ArrayList(u32) = .empty;
-    for (starts) |s| if (@max(s, cut) - @min(s, cut) >= min_chunk) try out.append(a, s); // starts too near the cut go
-    try out.append(a, cut);
-    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    errdefer out.deinit(a);
+    try out.ensureTotalCapacityPrecise(a, keep + 1);
+    if (sorted) {
+        var inserted = false;
+        for (starts) |s| {
+            if (@max(s, cut) - @min(s, cut) < min_chunk) continue;
+            if (!inserted and cut < s) {
+                out.appendAssumeCapacity(cut);
+                inserted = true;
+            }
+            out.appendAssumeCapacity(s);
+        }
+        if (!inserted) out.appendAssumeCapacity(cut);
+    } else {
+        for (starts) |s| if (@max(s, cut) - @min(s, cut) >= min_chunk) out.appendAssumeCapacity(s);
+        out.appendAssumeCapacity(cut);
+        std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    }
     return out.items;
 }
 
@@ -214,4 +259,61 @@ test "turn starts: optional suffix leaves the default plan and system cuts uncha
     try t.expectEqualSlices(u32, &.{2040}, try ordinary.request(a, &ids, 0));
     try t.expectEqualSlices(u32, &.{1920}, try active.request(a, &ids, 0));
     try t.expectEqualSlices(u32, try ordinary.request(a, &ids, 827), try active.request(a, &ids, 827));
+}
+
+fn oraclePoints(p: Plan, a: Allocator, ids: []const u32) ![]u32 {
+    var found: std.ArrayList(u32) = .empty;
+    var seen: usize = 0;
+    if (p.openers.len > 0) for (ids, 0..) |tok, i| {
+        if (std.mem.indexOfScalar(u32, p.openers, tok) == null) continue;
+        seen += 1;
+        if (seen == 2) {
+            try found.append(a, @intCast(i));
+            break;
+        }
+    };
+    const k = p.assistant.len;
+    if (k > 0 and ids.len >= k) for (0..ids.len - k + 1) |i| {
+        if (std.mem.eql(u32, ids[i..][0..k], p.assistant)) try found.append(a, @intCast(i));
+    };
+    std.mem.sort(u32, found.items, {}, std.sort.asc(u32));
+    var out: std.ArrayList(u32) = .empty;
+    for (found.items) |q| if (q > 0 and (out.items.len == 0 or out.items[out.items.len - 1] != q)) try out.append(a, q);
+    return out.items;
+}
+
+test "points and withCut match scalar oracle on overlapping assistant markers, opener ties, unsorted cuts, and OOM" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plans = [_]Plan{
+        .{ .step = 8, .openers = &.{10}, .assistant = &.{ 10, 7 }, .min_chunk = 3 },
+        .{ .step = 8, .openers = &.{ 10, 11 }, .assistant = &.{ 10, 10 }, .min_chunk = 2 },
+        .{ .step = 8, .openers = &.{99}, .assistant = &.{7}, .min_chunk = 2 },
+        .{ .step = 8, .openers = &.{10}, .assistant = &.{}, .min_chunk = 2 },
+    };
+    const seqs = [_][]const u32{
+        &.{ 10, 7, 1, 10, 7, 2, 10, 10, 10, 7, 99, 99 },
+        &.{ 10, 10, 10, 10, 11, 7, 10, 7 },
+        &.{ 7, 7, 7, 99, 1, 2, 99, 7 },
+    };
+    for (plans) |p| for (seqs) |ids| {
+        const got = try p.points(a, ids);
+        const want = try oraclePoints(p, a, ids);
+        try std.testing.expectEqualSlices(u32, want, got);
+    };
+    // Unsorted starts still yield sorted output in withCut.
+    try std.testing.expectEqualSlices(u32, &.{ 600, 1000, 4096 }, try withCut(a, &.{ 4096, 1000 }, 600, 4680, 256));
+
+    var no_remap = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_remap.allocator(), struct {
+        fn run(failing: Allocator, p: Plan, ids: []const u32) !void {
+            var ar: std.heap.ArenaAllocator = .init(failing);
+            defer ar.deinit();
+            const aa = ar.allocator();
+            const st = try p.starts(aa, ids);
+            _ = try withCut(aa, st, 5, ids.len, 2);
+        }
+    }.run, .{ plans[0], seqs[0] });
 }
