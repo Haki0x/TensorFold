@@ -62,7 +62,7 @@ pub const Log = struct {
     pub fn line(log: *Log, gpa: Allocator, event: usize) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        try writeObj(gpa, &out.writer, log.events.items[event]);
+        writeObj(gpa, &out.writer, log.events.items[event]) catch |e| return if (e == error.WriteFailed) error.OutOfMemory else e;
         return out.toOwnedSlice();
     }
 };
@@ -92,9 +92,18 @@ fn lessKey(_: void, a: Field, b: Field) bool {
     return std.mem.lessThan(u8, a.k, b.k);
 }
 
+const scan_width = 16;
+const ScanVec = @Vector(scan_width, u8);
+const ScanMask = u16;
+
 fn writeObj(gpa: Allocator, w: *std.Io.Writer, fields: []const Field) !void {
-    const sorted = try gpa.dupe(Field, fields);
-    defer gpa.free(sorted);
+    var stack_buf: [32]Field = undefined;
+    const heap_buf: ?[]Field = if (fields.len <= stack_buf.len) null else try gpa.dupe(Field, fields);
+    defer if (heap_buf) |h| gpa.free(h);
+    const sorted = if (heap_buf) |h| h else blk: {
+        @memcpy(stack_buf[0..fields.len], fields);
+        break :blk stack_buf[0..fields.len];
+    };
     std.mem.sort(Field, sorted, {}, lessKey);
     try w.writeByte('{');
     for (sorted, 0..) |x, i| {
@@ -108,13 +117,34 @@ fn writeObj(gpa: Allocator, w: *std.Io.Writer, fields: []const Field) !void {
 
 fn writeStr(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
-    for (s) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        0...9, 11...31 => try w.print("\\u{x:0>4}", .{c}),
-        else => try w.writeByte(c),
-    };
+    var start: usize = 0;
+    var pos: usize = 0;
+    while (pos < s.len) {
+        while (s.len - pos >= scan_width) {
+            const block: ScanVec = s[pos..][0..scan_width].*;
+            const m_ctrl: ScanMask = @bitCast(block < @as(ScanVec, @splat(32)));
+            const m_quote: ScanMask = @bitCast(block == @as(ScanVec, @splat('"')));
+            const m_slash: ScanMask = @bitCast(block == @as(ScanVec, @splat('\\')));
+            const mask = m_ctrl | m_quote | m_slash;
+            if (mask != 0) {
+                pos += @ctz(mask);
+                break;
+            }
+            pos += scan_width;
+        }
+        while (pos < s.len and s[pos] >= 32 and s[pos] != '"' and s[pos] != '\\') : (pos += 1) {}
+        if (pos > start) try w.writeAll(s[start..pos]);
+        if (pos == s.len) break;
+        switch (s[pos]) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            0...9, 11...31 => try w.print("\\u{x:0>4}", .{s[pos]}),
+            else => unreachable,
+        }
+        pos += 1;
+        start = pos;
+    }
     try w.writeByte('"');
 }
 
@@ -158,4 +188,64 @@ test "lines sort keys like json.dumps(sort_keys=True)" {
     const text = try log.line(gpa, i);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("{\"cut\":null,\"ev\":\"plan\",\"got\":[1,2],\"n\":2,\"stream\":\"g\",\"tree\":false}", text);
+}
+
+fn oracleWriteStr(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        0...9, 11...31 => try w.print("\\u{x:0>4}", .{c}),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+test "SIMD string escaping matches scalar oracle across all byte values and 16-byte boundaries" {
+    const gpa = std.testing.allocator;
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, i| b.* = @intCast(i);
+    const samples = [_][]const u8{
+        "",
+        "a",
+        "0123456789abcdef",
+        "0123456789abcdef\"tail\\end\n\x00\x0b\x1f",
+        "0123456789abcde\"0123456789abcde\\0123456789abcde\n0123456789abcde\x07",
+        &all_bytes,
+    };
+    for (samples) |s| {
+        var got: std.Io.Writer.Allocating = .init(gpa);
+        defer got.deinit();
+        var want: std.Io.Writer.Allocating = .init(gpa);
+        defer want.deinit();
+        try writeStr(&got.writer, s);
+        try oracleWriteStr(&want.writer, s);
+        try std.testing.expectEqualStrings(want.written(), got.written());
+    }
+}
+
+test "writeObj sorts both stack (<=32) and heap (>32) field sets and handles OOM cleanly" {
+    const gpa = std.testing.allocator;
+    var log = Log.init(gpa);
+    defer log.deinit();
+    var keys: [40][4]u8 = undefined;
+    var fields: [40]Field = undefined;
+    for (&keys, &fields, 0..) |*kb, *fld, idx| {
+        const rev = 39 - idx;
+        kb.* = .{ 'k', @intCast('0' + rev / 10), @intCast('0' + rev % 10), 'z' };
+        fld.* = f(kb, .{ .uint = rev });
+    }
+    const ev_idx = try log.add(&fields);
+    const line = try log.line(gpa, ev_idx);
+    defer gpa.free(line);
+    try std.testing.expect(std.mem.startsWith(u8, line, "{\"k00z\":0,\"k01z\":1,"));
+    try std.testing.expect(std.mem.endsWith(u8, line, ",\"k39z\":39}"));
+
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: Allocator, l: *Log, idx: usize) !void {
+            const out = try l.line(a, idx);
+            a.free(out);
+        }
+    }.run, .{ &log, ev_idx });
 }

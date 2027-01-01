@@ -116,14 +116,48 @@ pub const Cursor = struct {
 
 /// The best-first draft lanes, ordered by their chance of being reached and taken.
 pub fn best(gpa: Allocator, o: Odds, lanes: usize, depth_cap: usize) !Shape {
+    if (lanes == 0) return .{ .parents = &.{}, .ranks = &.{}, .depths = &.{}, .expected = 0 };
+    if (lanes <= 64) {
+        var q_mem: [80 * @sizeOf(Candidate)]u8 align(@alignOf(Candidate)) = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&q_mem);
+        const q_alloc = fba.allocator();
+        var cursor: Cursor = .{ .odds = o, .cap = @min(depth_cap, max_depth) };
+        if (cursor.cap > 0) {
+            cursor.queue.ensureTotalCapacityPrecise(q_alloc, lanes + 1) catch unreachable;
+            cursor.queue.push(q_alloc, .{ .parent = -1, .depth = 0, .rank = 0, .reach = 1, .value = o.chance(0, 0) }) catch unreachable;
+        }
+        var p_buf: [64]i32 = undefined;
+        var r_buf: [64]u8 = undefined;
+        var d_buf: [64]u8 = undefined;
+        var n: usize = 0;
+        while (n < lanes) {
+            const lane = (cursor.next(q_alloc) catch unreachable) orelse break;
+            p_buf[n] = lane.parent;
+            r_buf[n] = lane.rank;
+            d_buf[n] = lane.depth;
+            n += 1;
+        }
+        if (n == 0) return .{ .parents = &.{}, .ranks = &.{}, .depths = &.{}, .expected = cursor.expected };
+        const out_parents = try gpa.dupe(i32, p_buf[0..n]);
+        errdefer gpa.free(out_parents);
+        const out_ranks = try gpa.dupe(u8, r_buf[0..n]);
+        errdefer gpa.free(out_ranks);
+        return .{ .parents = out_parents, .ranks = out_ranks, .depths = try gpa.dupe(u8, d_buf[0..n]), .expected = cursor.expected };
+    }
+    const hint = @min(lanes, 256);
     var parents: std.ArrayList(i32) = .empty;
     errdefer parents.deinit(gpa);
     var rs: std.ArrayList(u8) = .empty;
     errdefer rs.deinit(gpa);
     var ds: std.ArrayList(u8) = .empty;
     errdefer ds.deinit(gpa);
-    var cursor = try Cursor.init(gpa, o, if (lanes > 0) depth_cap else 0);
+    var cursor = try Cursor.init(gpa, o, depth_cap);
     defer cursor.deinit(gpa);
+    if (cursor.cap > 0) {
+        try parents.ensureTotalCapacity(gpa, hint);
+        try rs.ensureTotalCapacity(gpa, hint);
+        try ds.ensureTotalCapacity(gpa, hint);
+    }
     while (parents.items.len < lanes) {
         const lane = try cursor.next(gpa) orelse break;
         try parents.append(gpa, lane.parent);
@@ -164,4 +198,50 @@ test "observed lanes move the odds from the prior" {
     try std.testing.expectApproxEqAbs((1.0 + 8.0) / (2.0 + 8.0), o.chance(0, 0), 1e-12);
     try std.testing.expectApproxEqAbs(0.2 / 3.0, o.chance(0, 1), 1e-12);
     try std.testing.expectEqual(@as(f64, 0.5), o.chance(1, 0));
+}
+
+test "best matches Cursor bit-for-bit across stack (<=64) and heap (>64) boundaries and handles OOM" {
+    const gpa = std.testing.allocator;
+    const odds_cases = [_]Odds{
+        Odds.init(.{ 0.6, 0.3, 0.1, 0.05 }, 8),
+        Odds.init(.{ 0.5, 0.5, 0.25, 0.25 }, 4),
+    };
+    for (odds_cases) |o| {
+        for ([_]usize{ 0, 1, 4, 16, 64, 65, 96 }) |lanes| {
+            const got = try best(gpa, o, lanes, max_depth);
+            defer got.deinit(gpa);
+            var cursor = try Cursor.init(gpa, o, if (lanes > 0) max_depth else 0);
+            defer cursor.deinit(gpa);
+            var want_p: std.ArrayList(i32) = .empty;
+            defer want_p.deinit(gpa);
+            var want_r: std.ArrayList(u8) = .empty;
+            defer want_r.deinit(gpa);
+            var want_d: std.ArrayList(u8) = .empty;
+            defer want_d.deinit(gpa);
+            while (want_p.items.len < lanes) {
+                const lane = try cursor.next(gpa) orelse break;
+                try want_p.append(gpa, lane.parent);
+                try want_r.append(gpa, lane.rank);
+                try want_d.append(gpa, lane.depth);
+            }
+            try std.testing.expectEqualSlices(i32, want_p.items, got.parents);
+            try std.testing.expectEqualSlices(u8, want_r.items, got.ranks);
+            try std.testing.expectEqualSlices(u8, want_d.items, got.depths);
+            try std.testing.expectEqual(@as(u64, @bitCast(cursor.expected)), @as(u64, @bitCast(got.expected)));
+        }
+    }
+    // depth_cap=1 yields only 4 lanes even with a huge lanes request.
+    const shallow = try best(gpa, odds_cases[0], 10000, 1);
+    defer shallow.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), shallow.parents.len);
+
+    var no_remap = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_remap.allocator(), struct {
+        fn run(a: Allocator, o: Odds) !void {
+            const s1 = try best(a, o, 12, max_depth);
+            defer s1.deinit(a);
+            const s2 = try best(a, o, 70, max_depth);
+            defer s2.deinit(a);
+        }
+    }.run, .{odds_cases[0]});
 }
