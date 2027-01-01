@@ -297,7 +297,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     }
                     w.* = fails;
                 }
-                if (direct) try std.testing.expect(walked[0] > 3 and walked[1] > walked[0]) else try std.testing.expect(walked[0] == 3 and walked[1] == 3);
+                // direct walks past mapped's three; chunk views stay on the stack, the whole layer spills
+                if (direct) try std.testing.expect(walked[0] > 3 and walked[1] > 3 and walked[0] >= walked[1]) else try std.testing.expect(walked[0] == 3 and walked[1] == 3);
             }
         }
 
