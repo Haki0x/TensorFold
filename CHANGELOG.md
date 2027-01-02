@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+Reduce RDMA/TP spin clock churn and transient staging allocations across fabric and CUDA paths.
+
 Use zero-alloc FITQ string slices, SIMD URL checks, and stack buffers in direct gather and structural tags.
 
 Widen CUDA UTQ decode, add mixed prefill, and overlap Qwen4 experts.
