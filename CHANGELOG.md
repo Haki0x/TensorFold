@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+Reject impossible cached token counts in conformance checks.
+
 Adopt config_fields across four more CLI, cluster, family, and living-weights parsers.
 
 - **Active KV spill test wait ceiling:** Align active KV spill fixture and policy test wait ceilings with the shared 60-second monotonic disk-test deadline.
