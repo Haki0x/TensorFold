@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+Widen CUDA UTQ decode, add mixed prefill, and overlap Qwen4 experts.
+
 Reject impossible cached token counts in conformance checks.
 
 Adopt config_fields across four more CLI, cluster, family, and living-weights parsers.
