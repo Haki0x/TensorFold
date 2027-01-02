@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+Use zero-alloc FITQ string slices, SIMD URL checks, and stack buffers in direct gather and structural tags.
+
 Widen CUDA UTQ decode, add mixed prefill, and overlap Qwen4 experts.
 
 Reject impossible cached token counts in conformance checks.
